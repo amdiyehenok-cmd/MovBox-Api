@@ -1199,8 +1199,11 @@ async function handleH5(req, res, u) {
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
     // A client that mints its own bearer reads the token out of this cookie,
-    // exactly as it would from h5-api itself.
+    // exactly as it would from h5-api itself. The header is the same token:
+    // Next.js's data cache does not keep `set-cookie`, so a client that
+    // caches this response would otherwise find no token on the second call.
     'set-cookie': `token=${token}; Path=/; SameSite=Lax; Max-Age=7776000; HttpOnly; Secure`,
+    'x-h5-token': token,
   });
   res.end(text);
 }
