@@ -11,6 +11,8 @@
 //   POST /search                    proxy to h5-api /subject/search with
 //                                  proper auth so the device can search
 //                                  the WHOLE boxmovies database
+//   ANY  /h5/<h5-path>              catalogue passthrough to h5-api, for
+//                                  callers whose own egress h5-api refuses
 //   GET  /subtitle?url=<encoded>&format=vtt|srt
 //                                  serve the caption, converted to WebVTT
 //                                  by default so a browser <track> can
@@ -1072,6 +1074,137 @@ async function handleMp4(req, res, url) {
  * lets the device do a real search of the whole boxmovies database
  * (e.g. 107 results for "avatar") with one POST.
  */
+// ── Catalogue passthrough ─────────────────────────────────────────────
+//
+// Why this exists: the website now runs on a Cloudflare Worker, and the
+// Worker CANNOT reach h5-api. h5-api rate-limits by source IP and answers
+// Cloudflare's shared egress pool with `HTTP 429 {"reason":
+// "RESOURCE_EXHAUSTED"}` on every call — including the token mint — so the
+// Worker rendered an empty catalogue and every title looked "missing".
+// Vercel (the previous host) has its own outbound addresses and never saw
+// this; Cloudflare Workers share one heavily-used pool.
+//
+// This relay runs on an ordinary address that h5-api accepts, so it is the
+// hop that carries the catalogue calls for the Worker. The mirrors
+// (boxmovies.org, moviebox01.com) do NOT work for this: they forward the
+// caller's IP, so h5-api still sees the blocked address.
+//
+// It is not an open proxy: only the read endpoints below are forwarded, and
+// only to h5-api.
+//
+//   GET  /h5/app/get-latest-app-pkgs?app_name=moviebox
+//   GET  /h5/home?host=boxmovies.org
+//   GET  /h5/tab-operating?tabId=...
+//   GET  /h5/subject/trending?page=&perPage=
+//   GET  /h5/detail?detailPath=...
+//   POST /h5/subject/filter
+//   POST /h5/subject/search
+//   POST /h5/subject/search-suggest
+//
+// The upstream's response is passed through verbatim (status + body), plus a
+// `set-cookie: token=...` so a client that mints its own bearer — the
+// Next.js app does exactly that — gets a usable token from here.
+
+const H5_PASSTHROUGH_PATHS = new Set([
+  '/app/get-latest-app-pkgs',
+  '/home',
+  '/tab-operating',
+  '/subject/trending',
+  '/subject/filter',
+  '/subject/search',
+  '/subject/search-suggest',
+  '/detail',
+]);
+
+/** The biggest upstream body we are willing to buffer (the /home row is ~1MB). */
+const H5_PASSTHROUGH_MAX_BYTES = 5 * 1024 * 1024;
+
+async function handleH5(req, res, u) {
+  const upstreamPath = u.pathname.slice('/h5'.length) || '/';
+  if (!H5_PASSTHROUGH_PATHS.has(upstreamPath)) {
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'path not allowed' }));
+    return;
+  }
+
+  let body = null;
+  if (req.method === 'POST') {
+    let raw = '';
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > 200_000) {
+        res.writeHead(413, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'body too large' }));
+        return;
+      }
+    }
+    if (raw) {
+      try {
+        body = JSON.parse(raw);
+      } catch (e) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid JSON body' }));
+        return;
+      }
+    }
+  } else if (req.method !== 'GET') {
+    res.writeHead(405, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'GET or POST required' }));
+    return;
+  }
+
+  // The caller's own bearer wins if it sent one — the Next.js app mints a
+  // token from this relay and sends it back on every call. Otherwise this
+  // relay mints one from its own (accepted) egress.
+  let token = '';
+  const incoming = req.headers['authorization'];
+  if (typeof incoming === 'string' && incoming.toLowerCase().startsWith('bearer ')) {
+    token = incoming.slice(7).trim();
+  }
+  if (!token) {
+    try {
+      token = await getOrMintForIp(clientIp(req));
+    } catch (e) {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: `token mint failed: ${e.message}` }));
+      return;
+    }
+  }
+
+  const target = `${H5}${upstreamPath}${u.search || ''}`;
+  const init = {
+    method: req.method,
+    headers: upstreamHeaders(token, body ? { 'Content-Type': 'application/json' } : {}),
+  };
+  if (body !== null) init.body = JSON.stringify(body);
+
+  let upstream;
+  try {
+    upstream = await fetch(target, init);
+  } catch (e) {
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: `upstream fetch failed: ${e.message}` }));
+    return;
+  }
+
+  const text = await upstream.text();
+  if (text.length > H5_PASSTHROUGH_MAX_BYTES) {
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'upstream response too large' }));
+    return;
+  }
+
+  res.writeHead(upstream.status, {
+    'content-type': 'application/json',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    // A client that mints its own bearer reads the token out of this cookie,
+    // exactly as it would from h5-api itself.
+    'set-cookie': `token=${token}; Path=/; SameSite=Lax; Max-Age=7776000; HttpOnly; Secure`,
+  });
+  res.end(text);
+}
+
 async function handleSearch(req, res) {
   if (req.method !== 'POST') {
     res.writeHead(405, { 'content-type': 'application/json' });
@@ -1217,6 +1350,7 @@ const server=http.createServer(async(req,res)=>{
       return;
     }
     if(u.pathname==='/search'){await handleSearch(req,res);return;}
+    if(u.pathname==='/h5'||u.pathname.startsWith('/h5/')){await handleH5(req,res,u);return;}
     if(u.pathname==='/subtitle'){const url=u.searchParams.get('url');if(!url){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({ok:false,error:'url required'}));return;}const fmt=(u.searchParams.get('format')||'vtt').toLowerCase();await handleSubtitle(req,res,url,fmt!=='srt');return;}
     if(u.pathname==='/reward'){await handleReward(req,res);return;}
     res.writeHead(404,{'content-type':'application/json'});res.end(JSON.stringify({ok:false,error:'not found'}));
