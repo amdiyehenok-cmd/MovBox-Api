@@ -72,6 +72,24 @@ Set `MEDIA_BASE=https://<worker>` and the `/stream` response hands out Worker
 media links automatically. The app needs no change: it passes the URLs
 through untouched.
 
+## Resilience (catalogue layer)
+
+The `/h5/*` and `/search` calls the website and the app depend on are built to ride out upstream trouble. The media path (`/mp4`) has its own machinery and is unaffected.
+
+| What | How |
+|---|---|
+| Deadline | every catalogue call times out after 12 s |
+| Retries | network error / 429 / 5xx → retried twice with jittered backoff (≈0.3 s, ≈1 s) |
+| Token healing | a refused token (401, or 400 "invalid token") → fresh mint + one retry; pooled tokens are replaced after 6 h |
+| Cache | `/home`, `/tab-operating`, `/subject/trending` 5 min · `/subject/filter` 10 min · `/subject/search` 15 min · `/subject/search-suggest` · `/detail` 30 min (`x-cache: hit/miss`) |
+| Stale-on-error | a stale answer is kept for 24 h and served when the upstream fails (`x-cache: stale`) |
+| Coalescing | identical requests in flight share one upstream call |
+| Crash guards | `unhandledRejection` / `uncaughtException` are logged, not fatal |
+| Graceful restart | SIGTERM drains in-flight requests before exiting (hard stop after 25 s) |
+| Health | `/health` → `catalogue: { ok, failed, staleServed, lastOkAt, lastErrorAt, lastError, inflight }` |
+
+Never send a session Bearer together with `X-Client-Token`: since 2026-12-14 h5-api answers 400 "invalid token" to a request that carries both.
+
 ## Env vars
 
 | Var | Default | Notes |
