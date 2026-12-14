@@ -260,6 +260,12 @@ function clientIp(req) {
 //   → response sets a `token` cookie that IS the JWT we send as Bearer.
 
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;   // 24h idle → evict
+// A token in constant use never went idle, so it was never replaced: the
+// Next.js site's Worker IP kept one token for days, and when the upstream
+// stopped accepting it every /h5/subject/search answered 400 "invalid
+// token" (2026-12-14). A token is now re-minted once it is this old, used
+// or not.
+const TOKEN_MAX_AGE_MS = 6 * 60 * 60 * 1000;  // 6h
 const tokenStore = new Map();   // ip → { token, uid, mintedAt, lastUsed }
 let tokenMintedTotal = 0;
 
@@ -293,7 +299,7 @@ async function mintOne() {
 async function getOrMintForIp(ip) {
   const now = Date.now();
   const e = tokenStore.get(ip);
-  if (e && now - e.lastUsed < TOKEN_TTL_MS) {
+  if (e && now - e.lastUsed < TOKEN_TTL_MS && now - e.mintedAt < TOKEN_MAX_AGE_MS) {
     e.lastUsed = now;
     return e.token;
   }
@@ -397,7 +403,15 @@ function upstreamHeaders(token, extra = {}) {
     'Accept': 'application/json, text/plain, */*',
     ...extra,
   };
-  if (token) h.Authorization = `Bearer ${token}`;
+  if (token) {
+    // A session Bearer and the clock token must not travel together: since
+    // 2026-12-14 h5-api answers 400 "invalid token" to a request carrying
+    // both (VERIFIED: the same Bearer alone succeeds, Bearer + X-Client-Token
+    // fails, in seconds or milliseconds). The app's gateway client already
+    // drops the clock token once it has a Bearer; the relay now does too.
+    h.Authorization = `Bearer ${token}`;
+    delete h['X-Client-Token'];
+  }
   return h;
 }
 
@@ -1157,11 +1171,13 @@ async function handleH5(req, res, u) {
   // token from this relay and sends it back on every call. Otherwise this
   // relay mints one from its own (accepted) egress.
   let token = '';
+  let pooled = false;
   const incoming = req.headers['authorization'];
   if (typeof incoming === 'string' && incoming.toLowerCase().startsWith('bearer ')) {
     token = incoming.slice(7).trim();
   }
   if (!token) {
+    pooled = true;
     try {
       token = await getOrMintForIp(clientIp(req));
     } catch (e) {
@@ -1179,15 +1195,31 @@ async function handleH5(req, res, u) {
   if (body !== null) init.body = JSON.stringify(body);
 
   let upstream;
+  let text;
   try {
     upstream = await fetch(target, init);
+    text = await upstream.text();
+    // The upstream refused a token from OUR pool (HTTP 401, or HTTP 400
+    // "invalid token"): mint a fresh one for this IP and try once more. A
+    // token the caller sent is the caller's to replace, so it is passed
+    // through untouched.
+    if (pooled && isRefusedToken(upstream.status, text)) {
+      console.log(`[h5] ${upstreamPath}: pooled token refused (${upstream.status}), re-minting`);
+      token = await refreshForIp(clientIp(req));
+      init.headers = upstreamHeaders(token, body ? { 'Content-Type': 'application/json' } : {});
+      upstream = await fetch(target, init);
+      text = await upstream.text();
+    }
   } catch (e) {
     res.writeHead(502, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: `upstream fetch failed: ${e.message}` }));
     return;
   }
 
-  const text = await upstream.text();
+  // A mint call: the upstream issued a brand-new token in its own cookie.
+  // That is the token the caller asked for — not the one we used to ask.
+  const issued = (upstream.headers.get('set-cookie') || '').match(/(?:^|,\s*)token=([^;]+)/i);
+  if (upstreamPath === '/app/get-latest-app-pkgs' && issued) token = issued[1];
   if (text.length > H5_PASSTHROUGH_MAX_BYTES) {
     res.writeHead(502, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: 'upstream response too large' }));
@@ -1206,6 +1238,12 @@ async function handleH5(req, res, u) {
     'x-h5-token': token,
   });
   res.end(text);
+}
+
+/** True when the upstream turned the bearer down. */
+function isRefusedToken(status, text) {
+  if (status === 401) return true;
+  return status === 400 && /invalid token/i.test(text || '');
 }
 
 async function handleSearch(req, res) {
@@ -1253,21 +1291,27 @@ async function handleSearch(req, res) {
 
   // /search uses a per-IP token too, even though it's the relay's job
   // to mint one. Without Bearer, h5-api returns 400.
-  const token = await getOrMintForIp(clientIp(req));
   // The upstream search endpoint takes a JSON body with these exact
   // field names. We pass through the user's keyword + pagination +
   // subjectType filter unchanged.
-  const upstream = await fetch(`${H5}/subject/search`, {
+  const ask = (token) => fetch(`${H5}/subject/search`, {
     method: 'POST',
     headers: upstreamHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ keyword, page, perPage, subjectType }),
   });
+  let upstream = await ask(await getOrMintForIp(clientIp(req)));
+  let text = await upstream.text();
+  if (isRefusedToken(upstream.status, text)) {
+    // A pooled token the upstream no longer accepts: one fresh mint, one retry.
+    upstream = await ask(await refreshForIp(clientIp(req)));
+    text = await upstream.text();
+  }
   if (!upstream.ok) {
     res.writeHead(upstream.status, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: `upstream ${upstream.status}` }));
     return;
   }
-  const data = await upstream.json();
+  const data = JSON.parse(text);
   cacheSet(cacheKey, data, CACHE_TTL.search);
   res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'miss' });
   res.end(JSON.stringify(data));
