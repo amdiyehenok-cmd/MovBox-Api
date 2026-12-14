@@ -272,6 +272,7 @@ let tokenMintedTotal = 0;
 async function mintOne() {
   const url = 'https://h5-api.aoneroom.com/wefeed-h5api-bff/app/get-latest-app-pkgs?app_name=moviebox';
   const r = await fetch(url, {
+    signal: AbortSignal.timeout(UPSTREAM_JSON_TIMEOUT_MS),
     headers: {
       Origin: 'https://boxmovies.org',
       Referer: 'https://boxmovies.org/',
@@ -1119,6 +1120,89 @@ async function handleMp4(req, res, url) {
 // `set-cookie: token=...` so a client that mints its own bearer — the
 // Next.js app does exactly that — gets a usable token from here.
 
+// ── Resilience for the catalogue (/h5) layer ─────────────────────────
+// The website and the app both depend on these JSON calls; the media path
+// (/mp4) has its own, separate machinery and is not touched here.
+//
+//  1. Every upstream call has a deadline, so one hung socket cannot hang a
+//     page, and is retried with jittered backoff on a network error, 429 or
+//     5xx — a one-second upstream blip no longer reaches the visitor.
+//  2. Read-only answers are cached. A fresh answer is served from memory;
+//     once it is stale it is still kept for STALE_MS and served whenever the
+//     upstream fails ("stale-on-error"), so a catalogue outage shows
+//     yesterday's catalogue instead of an error.
+//  3. Identical requests arriving together share one upstream call
+//     (request coalescing): a crawler burst or a cold cache costs one call.
+//  4. /health reports the last success and failure of this layer.
+
+const UPSTREAM_JSON_TIMEOUT_MS = 12_000;
+const UPSTREAM_RETRY_BACKOFF_MS = [300, 1000];
+const STALE_MS = 24 * 60 * 60 * 1000;
+
+/** How long an answer of each /h5 path stays fresh. 0 = never cached. */
+const H5_FRESH_MS = {
+  '/home': 5 * 60 * 1000,
+  '/tab-operating': 5 * 60 * 1000,
+  '/subject/trending': 5 * 60 * 1000,
+  '/subject/filter': 10 * 60 * 1000,
+  '/subject/search': 15 * 60 * 1000,
+  '/subject/search-suggest': 30 * 60 * 1000,
+  '/detail': 30 * 60 * 1000,
+  '/app/get-latest-app-pkgs': 0,
+};
+
+const h5Health = { ok: 0, failed: 0, staleServed: 0, lastOkAt: null, lastErrorAt: null, lastError: null };
+const h5Inflight = new Map();   // key → Promise<{ status, text, issued }>
+
+const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
+
+/** True when the status is a temporary refusal worth retrying. */
+function isRetryable(status) {
+  return status === 429 || status >= 500;
+}
+
+/**
+ * fetch() with a deadline and retries. Resolves to the upstream Response
+ * with its body already read as `text`. Throws only when every attempt
+ * failed on the network.
+ */
+async function fetchUpstreamJson(url, init) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= UPSTREAM_RETRY_BACKOFF_MS.length; attempt++) {
+    try {
+      const r = await fetch(url, { ...init, signal: AbortSignal.timeout(UPSTREAM_JSON_TIMEOUT_MS) });
+      const text = await r.text();
+      if (isRetryable(r.status) && attempt < UPSTREAM_RETRY_BACKOFF_MS.length) {
+        lastErr = new Error(`upstream ${r.status}`);
+      } else {
+        return { status: r.status, headers: r.headers, text };
+      }
+    } catch (e) {
+      lastErr = e;
+      if (attempt === UPSTREAM_RETRY_BACKOFF_MS.length) break;
+    }
+    const base = UPSTREAM_RETRY_BACKOFF_MS[attempt];
+    await sleepMs(base + Math.round(Math.random() * base * 0.5));
+  }
+  throw lastErr || new Error('upstream unreachable');
+}
+
+/** A 200 whose envelope says code 0 — the only answer worth caching. */
+function isGoodJson(status, text) {
+  if (status !== 200) return false;
+  try { return JSON.parse(text).code === 0; } catch { return false; }
+}
+
+process.on('unhandledRejection', (e) => {
+  // Node would otherwise exit on a stray rejection and take every open
+  // video stream with it. Log it; the request that caused it has its own
+  // error handling.
+  console.error('[process] unhandledRejection:', e && e.stack ? e.stack : e);
+});
+process.on('uncaughtException', (e) => {
+  console.error('[process] uncaughtException:', e && e.stack ? e.stack : e);
+});
+
 const H5_PASSTHROUGH_PATHS = new Set([
   '/app/get-latest-app-pkgs',
   '/home',
@@ -1188,56 +1272,105 @@ async function handleH5(req, res, u) {
   }
 
   const target = `${H5}${upstreamPath}${u.search || ''}`;
-  const init = {
-    method: req.method,
-    headers: upstreamHeaders(token, body ? { 'Content-Type': 'application/json' } : {}),
-  };
-  if (body !== null) init.body = JSON.stringify(body);
+  const freshMs = H5_FRESH_MS[upstreamPath] ?? 0;
+  // The answer does not depend on WHO asks, so the key leaves the token out.
+  const cacheKey = freshMs ? `h5|${req.method}|${upstreamPath}${u.search || ''}|${body !== null ? JSON.stringify(body) : ''}` : null;
 
-  let upstream;
-  let text;
-  try {
-    upstream = await fetch(target, init);
-    text = await upstream.text();
-    // The upstream refused a token from OUR pool (HTTP 401, or HTTP 400
-    // "invalid token"): mint a fresh one for this IP and try once more. A
-    // token the caller sent is the caller's to replace, so it is passed
-    // through untouched.
-    if (pooled && isRefusedToken(upstream.status, text)) {
-      console.log(`[h5] ${upstreamPath}: pooled token refused (${upstream.status}), re-minting`);
+  const send = (status, text, extra = {}) => {
+    res.writeHead(status, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+      // A client that mints its own bearer reads the token out of this cookie,
+      // exactly as it would from h5-api itself. The header is the same token:
+      // Next.js's data cache does not keep `set-cookie`, so a client that
+      // caches this response would otherwise find no token on the second call.
+      'set-cookie': `token=${token}; Path=/; SameSite=Lax; Max-Age=7776000; HttpOnly; Secure`,
+      'x-h5-token': token,
+      ...extra,
+    });
+    res.end(text);
+  };
+
+  // 1. A fresh cached answer.
+  const entry = cacheKey ? cache.get(cacheKey) : null;
+  if (entry && Date.now() - entry.ts < freshMs) {
+    send(200, entry.data.text, { 'x-cache': 'hit' });
+    return;
+  }
+
+  // 2. Ask the upstream — once, however many identical requests are waiting.
+  const ask = async () => {
+    const headersFor = (t) => upstreamHeaders(t, body ? { 'Content-Type': 'application/json' } : {});
+    const init = { method: req.method, headers: headersFor(token) };
+    if (body !== null) init.body = JSON.stringify(body);
+    let up = await fetchUpstreamJson(target, init);
+    // The upstream refused the token (HTTP 401, or HTTP 400 "invalid
+    // token") — ours from the pool, or a stale one the caller kept. Mint a
+    // fresh one for this IP and try once more, so the visitor still gets an
+    // answer; the caller's own retry logic replaces its token separately.
+    if (isRefusedToken(up.status, up.text)) {
+      console.log(`[h5] ${upstreamPath}: ${pooled ? 'pooled' : "caller's"} token refused (${up.status}), re-minting`);
       token = await refreshForIp(clientIp(req));
-      init.headers = upstreamHeaders(token, body ? { 'Content-Type': 'application/json' } : {});
-      upstream = await fetch(target, init);
-      text = await upstream.text();
+      up = await fetchUpstreamJson(target, { ...init, headers: headersFor(token) });
+    }
+    // A mint call: the upstream issued a brand-new token in its own cookie.
+    // That is the token the caller asked for — not the one we used to ask.
+    const issued = (up.headers.get('set-cookie') || '').match(/(?:^|,\s*)token=([^;]+)/i);
+    return { status: up.status, text: up.text, issued: issued ? issued[1] : null };
+  };
+
+  let result;
+  try {
+    if (cacheKey && h5Inflight.has(cacheKey)) {
+      result = await h5Inflight.get(cacheKey);
+    } else {
+      const p = ask();
+      if (cacheKey) {
+        h5Inflight.set(cacheKey, p);
+        p.finally(() => h5Inflight.delete(cacheKey)).catch(() => {});
+      }
+      result = await p;
     }
   } catch (e) {
-    res.writeHead(502, { 'content-type': 'application/json' });
+    h5Health.failed += 1;
+    h5Health.lastErrorAt = new Date().toISOString();
+    h5Health.lastError = `${upstreamPath}: ${e.message}`;
+    // 3. The upstream is down: yesterday's answer beats an error.
+    if (entry && Date.now() - entry.ts < STALE_MS) {
+      h5Health.staleServed += 1;
+      send(200, entry.data.text, { 'x-cache': 'stale' });
+      return;
+    }
+    res.writeHead(502, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
     res.end(JSON.stringify({ ok: false, error: `upstream fetch failed: ${e.message}` }));
     return;
   }
 
-  // A mint call: the upstream issued a brand-new token in its own cookie.
-  // That is the token the caller asked for — not the one we used to ask.
-  const issued = (upstream.headers.get('set-cookie') || '').match(/(?:^|,\s*)token=([^;]+)/i);
-  if (upstreamPath === '/app/get-latest-app-pkgs' && issued) token = issued[1];
-  if (text.length > H5_PASSTHROUGH_MAX_BYTES) {
+  if (upstreamPath === '/app/get-latest-app-pkgs' && result.issued) token = result.issued;
+
+  if (result.text.length > H5_PASSTHROUGH_MAX_BYTES) {
     res.writeHead(502, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: 'upstream response too large' }));
     return;
   }
 
-  res.writeHead(upstream.status, {
-    'content-type': 'application/json',
-    'cache-control': 'no-store',
-    'access-control-allow-origin': '*',
-    // A client that mints its own bearer reads the token out of this cookie,
-    // exactly as it would from h5-api itself. The header is the same token:
-    // Next.js's data cache does not keep `set-cookie`, so a client that
-    // caches this response would otherwise find no token on the second call.
-    'set-cookie': `token=${token}; Path=/; SameSite=Lax; Max-Age=7776000; HttpOnly; Secure`,
-    'x-h5-token': token,
-  });
-  res.end(text);
+  if (isGoodJson(result.status, result.text)) {
+    h5Health.ok += 1;
+    h5Health.lastOkAt = new Date().toISOString();
+    if (cacheKey) cacheSet(cacheKey, { text: result.text }, STALE_MS);
+  } else if (isRetryable(result.status) && entry && Date.now() - entry.ts < STALE_MS) {
+    // Still refusing after the retries: serve the last good answer.
+    h5Health.staleServed += 1;
+    send(200, entry.data.text, { 'x-cache': 'stale' });
+    return;
+  } else {
+    h5Health.failed += 1;
+    h5Health.lastErrorAt = new Date().toISOString();
+    h5Health.lastError = `${upstreamPath}: HTTP ${result.status} ${result.text.slice(0, 120)}`;
+  }
+
+  send(result.status, result.text, cacheKey ? { 'x-cache': 'miss' } : {});
 }
 
 /** True when the upstream turned the bearer down. */
@@ -1294,18 +1427,19 @@ async function handleSearch(req, res) {
   // The upstream search endpoint takes a JSON body with these exact
   // field names. We pass through the user's keyword + pagination +
   // subjectType filter unchanged.
-  const ask = (token) => fetch(`${H5}/subject/search`, {
+  const ask = (token) => fetchUpstreamJson(`${H5}/subject/search`, {
     method: 'POST',
     headers: upstreamHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ keyword, page, perPage, subjectType }),
   });
   let upstream = await ask(await getOrMintForIp(clientIp(req)));
-  let text = await upstream.text();
+  let text = upstream.text;
   if (isRefusedToken(upstream.status, text)) {
     // A pooled token the upstream no longer accepts: one fresh mint, one retry.
     upstream = await ask(await refreshForIp(clientIp(req)));
-    text = await upstream.text();
+    text = upstream.text;
   }
+  upstream.ok = upstream.status >= 200 && upstream.status < 300;
   if (!upstream.ok) {
     res.writeHead(upstream.status, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: `upstream ${upstream.status}` }));
@@ -1377,7 +1511,7 @@ setInterval(() => { probeUpstream(false); }, 60_000).unref();
 const server=http.createServer(async(req,res)=>{
   try{
     const u=new URL(req.url,`http://${req.headers.host}`);
-    if(u.pathname==='/health'){const m=process.memoryUsage();const up=await probeUpstream(false);res.writeHead(up.reachable?200:503,{'content-type':'application/json'});res.end(JSON.stringify({ok:true,ram_mb:Math.round(m.rss/1024/1024*10)/10,cache_size:cache.size,cache_mb:Math.round(cache.totalBytes/1048576*10)/10,token_pool_size:tokenStore.size,ip_plays_tracked:ipPlays.size,free_plays_per_day:FREE_PLAYS_PER_DAY,max_resolution:MAX_RESOLUTION,upstream:{reachable:up.reachable,status:up.status,ms:up.ms,err:up.err},uptime_s:Math.round(process.uptime())}));return;}
+    if(u.pathname==='/health'){const m=process.memoryUsage();const up=await probeUpstream(false);res.writeHead(up.reachable?200:503,{'content-type':'application/json'});res.end(JSON.stringify({ok:true,ram_mb:Math.round(m.rss/1024/1024*10)/10,cache_size:cache.size,cache_mb:Math.round(cache.totalBytes/1048576*10)/10,token_pool_size:tokenStore.size,ip_plays_tracked:ipPlays.size,free_plays_per_day:FREE_PLAYS_PER_DAY,max_resolution:MAX_RESOLUTION,upstream:{reachable:up.reachable,status:up.status,ms:up.ms,err:up.err},catalogue:{...h5Health,inflight:h5Inflight.size},uptime_s:Math.round(process.uptime())}));return;}
     if(u.pathname==='/stream'){const p={detailPath:u.searchParams.get('detailPath'),subjectId:u.searchParams.get('subjectId'),season:u.searchParams.get('season')||'0',episode:u.searchParams.get('episode')||'0'};await handleStream(req,res,p);return;}
     if(u.pathname==='/mp4'){await handleMp4(req, res, u.searchParams.get('url'));return;}
     // Re-mint a signed media URL for a known path.
@@ -1409,3 +1543,14 @@ server.headersTimeout = 60_000;
 server.keepAliveTimeout = 72_000;
 server.on('connection', (s) => s.setNoDelay(true));
 server.listen(PORT,HOSTNAME,()=>{console.log(`movbox-stream listening on http://${HOSTNAME}:${PORT}`);});
+
+// A redeploy sends SIGTERM. Stop taking new connections, let the requests
+// in flight finish (a video segment, a search), then exit — instead of
+// cutting every viewer off mid-stream. Hard stop after 25 s.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.log(`[process] ${sig}: draining connections`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 25_000).unref();
+  });
+}
